@@ -1,0 +1,13 @@
+{
+  "appId": "com.eren.kantongku",
+  "appName": "Kantongku",
+  "webDir": "www",
+  "backgroundColor": "#f3f5f5",
+  "plugins": {
+    "StatusBar": {
+      "style": "DARK",
+      "backgroundColor": "#0f766e",
+      "overlaysWebView": false
+    }
+  }
+}
