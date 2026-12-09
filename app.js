@@ -55,7 +55,11 @@
         out: [['Makanan', '🍔'], ['Belanja', '🛍️'], ['Hiburan', '🎉'], ['Transportasi', '🚗'], ['Tagihan', '🧾'], ['Kesehatan', '🩺'], ['Pendidikan', '🎓'], ['Lainnya', '📦']],
         in: [['Gaji', '💵'], ['Bisnis', '🏪'], ['Freelance', '💻'], ['Tabungan', '🏦'], ['Hadiah', '🎁'], ['Lainnya', '📦']]
       },
-      hide: false
+      hide: false,
+      meta: {},
+      tomb: {},
+      catsMod: 0,
+      catsH: null
     };
   }
   function migrate(d) {
@@ -73,8 +77,151 @@
     return defaults();
   }
   let S = load();
-  function persist() {
+  function saveLocal() {
     try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { toast('Gagal menyimpan data'); }
+  }
+  function persist() { stamp(); saveLocal(); scheduleSync(); }
+
+  /* ---------- sinkronisasi cloud (opsional; Firebase lewat REST) ---------- */
+  const COLL = ['books', 'wallets', 'txs', 'budgets', 'savings', 'bills', 'debts'];
+  const AKEY = 'kantongku.auth'; const CKEY = 'kantongku.cloudcfg'; const UKEY = 'kantongku.lastuid';
+  const BAKED = { apiKey: '', projectId: '' }; // boleh diisi permanen supaya tidak perlu input di tiap HP
+  function hash(s) { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return h; }
+  function sortKeys(m) { const r = {}; Object.keys(m || {}).sort().forEach((k) => { r[k] = m[k]; }); return r; }
+  // Catat waktu ubah tiap data & tanda hapus (tombstone) supaya dua HP bisa digabung dengan benar.
+  function stamp() {
+    const now = Date.now();
+    S.meta = S.meta || {}; S.tomb = S.tomb || {};
+    const seen = {};
+    COLL.forEach((k) => S[k].forEach((r) => {
+      seen[r.id] = 1;
+      const h = hash(JSON.stringify(r)); const m = S.meta[r.id];
+      if (!m || m.h !== h) S.meta[r.id] = { h, m: now };
+    }));
+    Object.keys(S.meta).forEach((id) => { if (!seen[id]) { S.tomb[id] = now; delete S.meta[id]; } });
+    const ch = JSON.stringify(S.cats);
+    if (S.catsH == null) { S.catsH = ch; S.catsMod = ch === JSON.stringify(defaults().cats) ? 0 : now; }
+    else if (S.catsH !== ch) { S.catsH = ch; S.catsMod = now; }
+  }
+  function payload() {
+    const o = { v: 1, cats: S.cats, catsMod: S.catsMod || 0 };
+    COLL.forEach((k) => { o[k] = S[k].slice().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)); });
+    o.meta = sortKeys(S.meta); o.tomb = sortKeys(S.tomb);
+    return o;
+  }
+  const isPristine = () => S.books.length === 1 && S.books[0].name === 'Buku Utama' && !S.wallets.length && !S.txs.length && !S.budgets.length && !S.savings.length && !S.bills.length && !S.debts.length;
+  function mergeRemote(R) {
+    if (isPristine() && R.books && R.books.length) { S.books = []; S.meta = {}; }
+    const tomb = Object.assign({}, R.tomb || {});
+    Object.keys(S.tomb || {}).forEach((id) => { tomb[id] = Math.max(tomb[id] || 0, S.tomb[id]); });
+    const meta = {};
+    COLL.forEach((k) => {
+      const map = {};
+      (S[k] || []).forEach((r) => { map[r.id] = { r, m: (S.meta[r.id] || {}).m || 0 }; });
+      (R[k] || []).forEach((r) => {
+        const m = ((R.meta || {})[r.id] || {}).m || 0; const cur = map[r.id];
+        if (!cur || m > cur.m) map[r.id] = { r, m };
+      });
+      S[k] = Object.keys(map).map((id) => map[id]).filter((x) => !(tomb[x.r.id] && tomb[x.r.id] >= x.m)).map((x) => { meta[x.r.id] = { h: hash(JSON.stringify(x.r)), m: x.m }; return x.r; });
+    });
+    S.meta = meta; S.tomb = tomb;
+    if (R.cats && (R.catsMod || 0) > (S.catsMod || 0)) { S.cats = R.cats; S.catsMod = R.catsMod; S.catsH = JSON.stringify(R.cats); }
+    if (!S.books.length) S.books = [{ id: uid(), name: 'Buku Utama' }];
+    if (!byId(S.books, S.activeBook)) S.activeBook = S.books[0].id;
+  }
+  // Ganti seluruh data (pulihkan / hapus semua) dan tandai yang lama sebagai terhapus agar ikut terhapus di cloud.
+  function replaceAll(n) {
+    const now = Date.now(); const keep = {};
+    n = migrate(n);
+    COLL.forEach((k) => n[k].forEach((r) => { keep[r.id] = 1; }));
+    const tomb = Object.assign({}, S.tomb || {});
+    COLL.forEach((k) => S[k].forEach((r) => { if (!keep[r.id]) tomb[r.id] = now; }));
+    Object.keys(keep).forEach((id) => { delete tomb[id]; });
+    n.tomb = tomb; n.meta = {}; n.catsH = null;
+    S = n; stamp();
+  }
+
+  const cfg = () => {
+    let c = {};
+    try { c = JSON.parse(localStorage.getItem(CKEY)) || {}; } catch (e) { /* abaikan */ }
+    return { apiKey: BAKED.apiKey || c.apiKey || '', projectId: BAKED.projectId || c.projectId || '' };
+  };
+  const getAuth = () => { try { return JSON.parse(localStorage.getItem(AKEY)); } catch (e) { return null; } };
+  const setAuth = (a) => { try { if (a) localStorage.setItem(AKEY, JSON.stringify(a)); else localStorage.removeItem(AKEY); } catch (e) { /* abaikan */ } };
+  async function api(url, opts) {
+    const r = await fetch(url, opts);
+    let j = {};
+    try { j = await r.json(); } catch (e) { /* kosong */ }
+    if (!r.ok) { const er = new Error((j.error && (j.error.message || j.error.status)) || 'HTTP ' + r.status); er.code = r.status; throw er; }
+    return j;
+  }
+  function authMsg(e) {
+    const m = String((e && e.message) || e);
+    if (/EMAIL_EXISTS/.test(m)) return 'Email sudah terdaftar, silakan tekan Masuk';
+    if (/INVALID_LOGIN_CREDENTIALS|INVALID_PASSWORD|EMAIL_NOT_FOUND/.test(m)) return 'Email atau password salah';
+    if (/WEAK_PASSWORD/.test(m)) return 'Password terlalu lemah (minimal 6 karakter)';
+    if (/INVALID_EMAIL/.test(m)) return 'Format email tidak valid';
+    if (/OPERATION_NOT_ALLOWED/.test(m)) return 'Login email/password belum diaktifkan di Firebase';
+    if (/TOO_MANY_ATTEMPTS/.test(m)) return 'Terlalu banyak percobaan, coba lagi nanti';
+    if (/API key/i.test(m)) return 'API key Firebase salah';
+    if (/PERMISSION_DENIED|Missing or insufficient/i.test(m)) return 'Aturan (Rules) Firestore belum benar, cek panduan';
+    if (/does not exist/i.test(m)) return 'Firestore belum dibuat di proyek Firebase';
+    if (/Failed to fetch|NetworkError|Load failed/i.test(m)) return 'Tidak ada koneksi internet';
+    return m;
+  }
+  async function authCall(mode, email, password) {
+    const ep = mode === 'up' ? 'accounts:signUp' : 'accounts:signInWithPassword';
+    const j = await api(`https://identitytoolkit.googleapis.com/v1/${ep}?key=${cfg().apiKey}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password, returnSecureToken: true }) });
+    setAuth({ email: j.email || email, uid: j.localId, idToken: j.idToken, refreshToken: j.refreshToken, exp: Date.now() + (+j.expiresIn || 3600) * 1000 - 60000, last: 0 });
+  }
+  async function token() {
+    const a = getAuth();
+    if (!a) throw new Error('NO_AUTH');
+    if (Date.now() < a.exp) return a;
+    const j = await api('https://securetoken.googleapis.com/v1/token?key=' + cfg().apiKey, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(a.refreshToken) });
+    a.idToken = j.id_token; a.refreshToken = j.refresh_token || a.refreshToken; a.exp = Date.now() + (+j.expires_in || 3600) * 1000 - 60000;
+    setAuth(a);
+    return a;
+  }
+  let syncing = false; let again = false; let timer = 0;
+  function scheduleSync() { if (!getAuth()) return; clearTimeout(timer); timer = setTimeout(() => { sync(); }, 2500); }
+  async function sync(manual) {
+    const c = cfg();
+    if (!getAuth() || !c.apiKey || !c.projectId) return;
+    if (syncing) { again = true; if (manual) toast('Sedang menyinkronkan...'); return; }
+    syncing = true;
+    const before = JSON.stringify(payload());
+    try {
+      const a = await token();
+      const url = `https://firestore.googleapis.com/v1/projects/${c.projectId}/databases/(default)/documents/users/${a.uid}`;
+      const hd = { Authorization: 'Bearer ' + a.idToken };
+      let raw = null;
+      try {
+        const j = await api(url, { headers: hd });
+        raw = (j.fields && j.fields.data && j.fields.data.stringValue) || null;
+      } catch (e) {
+        if (!(e.code === 404 && /document/i.test(e.message) && /not found/i.test(e.message))) throw e;
+      }
+      if (raw) mergeRemote(JSON.parse(raw));
+      stamp(); saveLocal();
+      const out = JSON.stringify(payload());
+      if (out !== raw) {
+        if (out.length > 950000) throw new Error('Data terlalu besar untuk disinkronkan');
+        await api(url + '?updateMask.fieldPaths=data&updateMask.fieldPaths=updatedAt', { method: 'PATCH', headers: Object.assign({ 'Content-Type': 'application/json' }, hd), body: JSON.stringify({ fields: { data: { stringValue: out }, updatedAt: { integerValue: String(Date.now()) } } }) });
+      }
+      const a2 = getAuth();
+      if (a2) { a2.last = Date.now(); setAuth(a2); }
+      ui.syncMsg = '';
+      if (manual) toast('Sinkronisasi selesai');
+    } catch (e) {
+      const m = String((e && e.message) || e);
+      if (/TOKEN_EXPIRED|USER_DISABLED|USER_NOT_FOUND|INVALID_REFRESH_TOKEN|INVALID_GRANT/.test(m)) { setAuth(null); ui.syncMsg = 'Sesi berakhir, silakan masuk lagi'; }
+      else ui.syncMsg = authMsg(e);
+      if (manual) toast(ui.syncMsg);
+    }
+    syncing = false;
+    if ((JSON.stringify(payload()) !== before || ui.tab === 'settings') && !ui.searching) render(true);
+    if (again) { again = false; scheduleSync(); }
   }
 
   const ui = { tab: 'home', period: 'day', cur: new Date(), wtab: 'saldo', rtab: 'budget', rmode: 'month', rcur: new Date(), searching: false, q: '' };
@@ -362,11 +509,15 @@
     const books = S.books.map((b) => `<div class="row-i" data-a="bookedit" data-v="${b.id}"><div class="ico">📒</div><div class="grow">${esc(b.name)}${b.id === S.activeBook ? '<span class="badge">Aktif</span>' : ''}</div>${ic('right')}</div>`).join('');
     const catRow = (t, icn, l) => `<div class="row-i" data-a="catmanage" data-v="${t}"><div class="ico">${icn}</div><div class="grow">${l}</div>${ic('right')}</div>`;
     const dataRow = (a, icn, l, s) => `<div class="row-i" data-a="${a}"><div class="ico">${icn}</div><div class="grow"><div>${l}</div><div class="mut sm">${s}</div></div>${ic('right')}</div>`;
+    const au = getAuth();
+    const acct = au
+      ? `<h4>Akun</h4><div class="card"><div class="mut sm">Masuk sebagai</div><b>${esc(au.email)}</b><div class="mut sm" style="margin-top:4px">${ui.syncMsg ? '<span class="out">' + esc(ui.syncMsg) + '</span>' : au.last ? 'Terakhir sinkron ' + hm(au.last) : 'Belum sinkron'}</div></div><div class="btns" style="margin-top:0"><button class="btn" data-a="syncnow">Sinkronkan sekarang</button><button class="btn danger" data-a="logout">Keluar</button></div>`
+      : `<h4>Akun</h4><button class="btn full" data-a="login">Masuk dengan email</button><p class="mut sm" style="margin:8px 4px">Masuk dengan email yang sama di semua HP supaya saldo dan catatannya selalu sama.</p><button class="btn ghost full" data-a="cloudcfg">Atur koneksi cloud</button>`;
     return `<header class="top"><div class="row"><div class="lbl">Pengaturan</div></div><div style="height:10px"></div></header><main>
       <h4>Buku</h4>${books}<button class="btn ghost full" data-a="bookadd">+ Buku baru</button>
       <h4>Kategori</h4>${catRow('out', '📤', 'Kategori pengeluaran')}${catRow('in', '📥', 'Kategori pemasukan')}
       <h4>Data</h4>${dataRow('backup', '💾', 'Cadangkan data', 'Bagikan atau salin cadangan ke tempat aman')}${dataRow('restore', '♻️', 'Pulihkan data', 'Tempel cadangan untuk mengembalikan data')}${dataRow('wipe', '🗑️', 'Hapus semua data', 'Mengosongkan aplikasi ini')}
-      <h4>Tentang</h4><p class="mut sm" style="margin:0 4px">Kantongku v1.0. Semua data tersimpan di HP ini (offline). Jika aplikasi dihapus, data ikut hilang, jadi cadangkan secara berkala.</p></main>`;
+      <h4>Tentang</h4><p class="mut sm" style="margin:0 4px">Kantongku v1.0. Semua data tersimpan di HP ini (offline). Jika aplikasi dihapus, data ikut hilang, jadi cadangkan secara berkala.</p>${acct}</main>`;
   }
 
   /* ---------- form transaksi ---------- */
@@ -589,7 +740,41 @@
     try { d = JSON.parse($('#rs').value); } catch (e) { return toast('Teks cadangan tidak valid'); }
     if (!d || !Array.isArray(d.books) || !d.books.length || !Array.isArray(d.txs)) return toast('Format cadangan tidak dikenali');
     if (!confirm('Ganti semua data sekarang dengan cadangan ini?')) return;
-    S = migrate(d); persist(); closeSheet(); render(); toast('Data dipulihkan');
+    replaceAll(d); persist(); closeSheet(); render(); toast('Data dipulihkan');
+  }
+
+  /* ---------- akun (login email) ---------- */
+  function cloudCfgSheet() {
+    openSheet(`<h3>Koneksi Cloud</h3><p class="mut sm">Tempel isi <b>firebaseConfig</b> dari Firebase Console (Project settings &gt; Your apps). Yang dibaca hanya apiKey dan projectId.</p><textarea id="cc-text" rows="7" placeholder='const firebaseConfig = { apiKey: "...", projectId: "...", ... };'></textarea><div class="btns"><button class="btn" data-a="cloudsave">Simpan</button></div>`);
+  }
+  function cloudSave() {
+    const t = $('#cc-text').value;
+    const k = /["']?apiKey["']?\s*[:=]\s*["']([^"']+)["']/.exec(t);
+    const p = /["']?projectId["']?\s*[:=]\s*["']([^"']+)["']/.exec(t);
+    if (!k || !p) return toast('apiKey/projectId tidak ditemukan. Tempel seluruh isi firebaseConfig');
+    try { localStorage.setItem(CKEY, JSON.stringify({ apiKey: k[1], projectId: p[1] })); } catch (e) { return toast('Gagal menyimpan'); }
+    toast('Koneksi cloud tersimpan');
+    closeSheet(); loginSheet();
+  }
+  function loginSheet() {
+    const c = cfg();
+    if (!c.apiKey || !c.projectId) { cloudCfgSheet(); return; }
+    openSheet(`<h3>Masuk dengan Email</h3><p class="mut sm">Pakai email dan password yang sama di semua HP. Tanpa kode OTP atau verifikasi email.</p>${fld('Email', '<input id="l-email" type="email" autocomplete="email" autocapitalize="none" placeholder="nama@email.com">')}${fld('Password (minimal 6 karakter)', '<input id="l-pass" type="password" autocomplete="current-password">')}<div class="btns"><button class="btn" data-a="dologin">Masuk</button><button class="btn ghost" data-a="dosignup">Daftar akun baru</button></div><p class="mut sm">Data di HP ini akan digabung dengan data akun.</p>`);
+  }
+  async function doAuth(mode) {
+    const email = $('#l-email').value.trim(); const pass = $('#l-pass').value;
+    if (!/^\S+@\S+\.\S+$/.test(email)) return toast('Format email tidak valid');
+    if (pass.length < 6) return toast('Password minimal 6 karakter');
+    toast('Memproses...');
+    try { await authCall(mode, email, pass); } catch (e) { return toast(authMsg(e)); }
+    const a = getAuth();
+    const has = S.wallets.length || S.txs.length || S.savings.length || S.bills.length || S.debts.length;
+    let last = '';
+    try { last = localStorage.getItem(UKEY); } catch (e) { /* abaikan */ }
+    if (has && last !== a.uid && !confirm('Data yang ada di HP ini akan digabung dengan data akun ini. Lanjutkan?')) { setAuth(null); return toast('Dibatalkan'); }
+    try { localStorage.setItem(UKEY, a.uid); } catch (e) { /* abaikan */ }
+    closeSheet(); render(true);
+    return sync(true);
   }
 
   /* ---------- aksi ---------- */
@@ -671,7 +856,14 @@
       }
       case 'restore': restoreSheet(); break;
       case 'restoreok': restoreOk(); break;
-      case 'wipe': if (confirm('Hapus SEMUA data di aplikasi ini? Tindakan ini tidak bisa dibatalkan.') && confirm('Yakin? Pastikan sudah punya cadangan.')) { S = defaults(); persist(); render(); toast('Data dikosongkan'); } break;
+      case 'wipe': if (confirm('Hapus SEMUA data di aplikasi ini? ' + (getAuth() ? 'Data di akun cloud juga akan terhapus. ' : '') + 'Tindakan ini tidak bisa dibatalkan.') && confirm('Yakin? Pastikan sudah punya cadangan.')) { replaceAll(defaults()); persist(); render(); toast('Data dikosongkan'); } break;
+      case 'login': loginSheet(); break;
+      case 'dologin': doAuth('in'); break;
+      case 'dosignup': doAuth('up'); break;
+      case 'cloudcfg': cloudCfgSheet(); break;
+      case 'cloudsave': cloudSave(); break;
+      case 'syncnow': if (!getAuth()) toast('Belum masuk'); else sync(true); break;
+      case 'logout': if (confirm('Keluar dari akun? Data di HP ini tetap ada.')) { setAuth(null); ui.syncMsg = ''; render(true); } break;
       case 'sheetclose': closeSheet(); break;
       default: break;
     }
@@ -694,5 +886,11 @@
     else if (t.id === 'f-w2') F.toWalletId = t.value;
   });
 
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleSync(); });
+  window.addEventListener('online', scheduleSync);
+  setInterval(() => { if (!document.hidden) scheduleSync(); }, 120000);
+
+  stamp(); saveLocal();
   render();
+  if (getAuth()) setTimeout(() => { sync(); }, 800);
 })();
