@@ -19,7 +19,8 @@
     right: 'M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z',
     back: 'M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z',
     del: 'M22 3H7c-.69 0-1.23.35-1.59.88L0 12l5.41 8.11c.36.53.9.89 1.59.89h15c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-3 12.59L17.59 17 14 13.41 10.41 17 9 15.59 12.59 12 9 8.41 10.41 7 14 10.59 17.59 7 19 8.41 15.41 12 19 15.59z',
-    close: 'M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z'
+    close: 'M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z',
+    pen: 'M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z'
   };
   const NAVIC = { home: 'home', wallet: 'wallet', report: 'chart', settings: 'gear' };
 
@@ -224,7 +225,7 @@
     if (again) { again = false; scheduleSync(); }
   }
 
-  const ui = { tab: 'home', period: 'day', cur: new Date(), wtab: 'saldo', rtab: 'budget', rmode: 'month', rcur: new Date(), searching: false, q: '' };
+  const ui = { tab: 'home', period: 'day', cur: new Date(), wtab: 'saldo', rtab: 'budget', rmode: 'month', rcur: new Date(), searching: false, q: '', wid: null, wcur: new Date() };
   let F = null; // form transaksi
 
   /* ---------- tanggal ---------- */
@@ -350,7 +351,8 @@
     else body = viewSettings();
     const nav = [['home', 'Beranda'], ['wallet', 'Dompet'], ['report', 'Laporan'], ['settings', 'Pengaturan']]
       .map(([k, l]) => `<button class="nv${ui.tab === k ? ' on' : ''}" data-a="tab" data-v="${k}">${ic(NAVIC[k])}<span>${l}</span></button>`).join('');
-    $('#app').innerHTML = body + (ui.tab !== 'settings' ? `<button class="fab" data-a="fab" aria-label="Tambah">${ic('plus')}</button>` : '') + `<nav class="bottom">${nav}</nav>`;
+    const showFab = ui.tab !== 'settings' && !(ui.tab === 'wallet' && ui.wtab === 'saldo' && detailWallet());
+    $('#app').innerHTML = body + (showFab ? `<button class="fab" data-a="fab" aria-label="Tambah">${ic('plus')}</button>` : '') + `<nav class="bottom">${nav}</nav>`;
     if (keep && $('main')) $('main').scrollTop = sc;
   }
 
@@ -361,16 +363,24 @@
     if (!q) return [];
     return bookTxs().filter((t) => txText(t).toLowerCase().includes(q)).sort((a, b) => b.ts - a.ts);
   }
-  function txRow(t) {
+  // Nilai bertanda dari sudut pandang satu dompet (pindah saldo masuk = +, keluar = -).
+  function signed(t, wid) {
+    if (t.type === 'in') return t.amount;
+    if (t.type === 'out') return -t.amount;
+    return t.toWalletId === wid ? t.amount : -t.amount;
+  }
+  function txRow(t, wid) {
     const isT = t.type === 'transfer';
     const w = wal(t.walletId); const w2 = wal(t.toWalletId);
     const title = isT ? 'Pindah Saldo' : t.cat || 'Lainnya';
     const icon = isT ? '🔁' : catIcon(t.type, t.cat);
-    const sub = [hm(t.ts), isT ? `${w ? w.name : '?'} → ${w2 ? w2.name : '?'}` : (w ? w.name : '')].filter(Boolean).join(' · ');
-    const amt = isT ? `<b>${rp(t.amount)}</b>` : t.type === 'in' ? `<b class="in">+${rp(t.amount)}</b>` : `<b class="out">-${rp(t.amount)}</b>`;
+    const sub = [hm(t.ts), isT ? `${w ? w.name : '?'} → ${w2 ? w2.name : '?'}` : (wid ? '' : (w ? w.name : ''))].filter(Boolean).join(' · ');
+    let amt = isT ? `<b>${rp(t.amount)}</b>` : t.type === 'in' ? `<b class="in">+${rp(t.amount)}</b>` : `<b class="out">-${rp(t.amount)}</b>`;
+    if (isT && wid) amt = t.toWalletId === wid ? `<b class="in">+${rp(t.amount)}</b>` : `<b class="out">-${rp(t.amount)}</b>`;
     return `<div class="row-i" data-a="tx" data-v="${t.id}"><div class="ico">${icon}</div><div class="grow"><div>${esc(title)}</div><div class="mut sm">${esc(sub)}</div>${t.note ? `<div class="mut sm">${esc(t.note)}</div>` : ''}</div>${amt}</div>`;
   }
-  function listHtml(list, searching) {
+  function listHtml(list, searching, wid) {
+    if (!list.length && wid) return '<div class="empty">Belum ada transaksi di dompet ini<small>Pada bulan ini. Gunakan tombol di atas untuk mencatat</small></div>';
     if (!list.length) {
       const hint = searching ? 'Ketik untuk mencari catatan, kategori, atau dompet' : (bookWallets().length ? 'Ketuk tombol + untuk mencatat' : 'Buat dompet dulu di tab Dompet, lalu catat transaksi');
       return `<div class="empty">${searching ? 'Tidak ada hasil' : 'Belum ada transaksi'}<small>${hint}</small></div>`;
@@ -383,8 +393,8 @@
       g.items.push(t);
     });
     return groups.map((g) => {
-      const sm = sums(g.items); const net = sm.i - sm.o;
-      return `<div class="dayh"><span>${dayLabel(g.ts)}</span><span class="${net < 0 ? 'out' : 'in'}">${net < 0 ? '-' : '+'}${rp(Math.abs(net))}</span></div>` + g.items.map(txRow).join('');
+      const sm = sums(g.items); const net = wid ? g.items.reduce((a, t) => a + signed(t, wid), 0) : sm.i - sm.o;
+      return `<div class="dayh"><span>${dayLabel(g.ts)}</span><span class="${net < 0 ? 'out' : 'in'}">${net < 0 ? '-' : '+'}${rp(Math.abs(net))}</span></div>` + g.items.map((t) => txRow(t, wid)).join('');
     }).join('');
   }
   function viewHome() {
@@ -408,7 +418,30 @@
   }
 
   /* ----- dompet ----- */
+  function detailWallet() {
+    if (!ui.wid) return null;
+    const w = wal(ui.wid);
+    if (!w || w.bookId !== S.activeBook) { ui.wid = null; return null; }
+    return w;
+  }
+  function hideDetail() { ui.wid = null; render(); }
+  function exitDetail() { if (ui.wid) closeLayer(hideDetail); }
+  function openDetail(id) { ui.wid = id; ui.wcur = new Date(); render(); pushLayer(hideDetail); }
+  function viewWalletDetail(w) {
+    const r = range('month', ui.wcur);
+    const list = S.txs.filter((t) => (t.walletId === w.id || t.toWalletId === w.id) && t.ts >= r[0] && t.ts < r[1]).sort((a, b) => b.ts - a.ts);
+    let i = 0; let o = 0;
+    list.forEach((t) => { if (t.walletId !== w.id) return; if (t.type === 'in') i += t.amount; else if (t.type === 'out') o += t.amount; });
+    const b = bal(w);
+    return `<header class="top"><div class="row"><button class="ib" data-a="wback" aria-label="Kembali">${ic('back')}</button><div class="lbl">${esc(w.name)}</div><span class="sp"></span><button class="ib" data-a="walletedit" data-v="${w.id}" aria-label="Ubah dompet">${ic('pen')}</button></div>
+      <div class="row"><button class="ib" data-a="wprev">${ic('left')}</button><div class="lbl">${label('month', ui.wcur)}</div><button class="ib" data-a="wnext">${ic('right')}</button></div><div style="height:8px"></div></header><main>
+      <div class="card"><div class="between"><span class="mut">Saldo dompet</span>${w.counted === false ? '<span class="chip">Tidak masuk laporan</span>' : ''}</div><div class="big ${b < 0 ? 'out' : ''}">${M(b)}</div><div class="two"><div><span class="mut">Pemasukan</span><b class="in">${M(i)}</b></div><div><span class="mut">Pengeluaran</span><b class="out">${M(o)}</b></div></div></div>
+      <div class="btns" style="margin:0 0 6px"><button class="btn" data-a="wadd" data-t="in" data-v="${w.id}">+ Pemasukan</button><button class="btn danger" data-a="wadd" data-t="out" data-v="${w.id}">− Pengeluaran</button><button class="btn ghost" data-a="wadd" data-t="transfer" data-v="${w.id}">Pindah Saldo</button></div>
+      <div id="list">${listHtml(list, false, w.id)}</div></main>`;
+  }
   function viewWallet() {
+    const dw = ui.wtab === 'saldo' ? detailWallet() : null;
+    if (dw) return viewWalletDetail(dw);
     let h = `<header class="top"><div class="row"><div class="lbl">Dompet</div><span class="sp"></span><button class="chip light" data-a="books">${esc(bookName())} ▾</button></div>${seg('wtab', [['saldo', 'Saldo'], ['tabungan', 'Tabungan'], ['tagihan', 'Tagihan'], ['utang', 'Utang']], ui.wtab)}</header><main>`;
     if (ui.wtab === 'saldo') {
       const ws = bookWallets();
@@ -521,11 +554,12 @@
   }
 
   /* ---------- form transaksi ---------- */
-  function openTx(t) {
+  function openTx(t, preset) {
     const ws = bookWallets();
     F = t
       ? { id: t.id, type: t.type, amount: String(t.amount), walletId: t.walletId || '', toWalletId: t.toWalletId || '', cat: t.cat || '', note: t.note || '', ts: t.ts }
       : { id: null, type: 'out', amount: '', walletId: (wal(S.lastWallet) && wal(S.lastWallet).bookId === S.activeBook ? S.lastWallet : (ws[0] && ws[0].id)) || '', toWalletId: '', cat: '', note: '', ts: Date.now() };
+    if (!t && preset) { if (preset.type) F.type = preset.type; if (preset.walletId) F.walletId = preset.walletId; }
     $('#overlay').className = 'open';
     paintForm();
     pushLayer(hideForm);
@@ -601,7 +635,8 @@
     S.txs = S.txs.filter((t) => t.type !== 'transfer' || (t.walletId !== id && t.toWalletId !== id));
     S.txs.forEach((t) => { if (t.walletId === id) t.walletId = null; });
     S.wallets = S.wallets.filter((w) => w.id !== id);
-    persist(); closeSheet(); render(true);
+    persist(); closeSheet();
+    if (ui.wid === id) closeLayer(hideDetail); else render(true);
   }
 
   /* ---------- tabungan ---------- */
@@ -785,7 +820,7 @@
   }
   function act(a, v, d) {
     switch (a) {
-      case 'tab': ui.tab = v; ui.searching = false; render(); break;
+      case 'tab': exitDetail(); ui.tab = v; ui.searching = false; render(); break;
       case 'set': ui[d.k] = v; render(true); break;
       case 'prev': ui.cur = shift(ui.period, ui.cur, -1); render(true); break;
       case 'next': ui.cur = shift(ui.period, ui.cur, 1); render(true); break;
@@ -820,7 +855,12 @@
         else F.amount = (F.amount + v).replace(/^0+/, '').slice(0, 12);
         $('#amt').textContent = rp(+F.amount || 0); break;
       case 'txsave': txSave(); break;
-      case 'wallet': walletForm(v); break;
+      case 'wallet': openDetail(v); break;
+      case 'walletedit': walletForm(v); break;
+      case 'wback': closeLayer(hideDetail); break;
+      case 'wprev': ui.wcur = shift('month', ui.wcur, -1); render(true); break;
+      case 'wnext': ui.wcur = shift('month', ui.wcur, 1); render(true); break;
+      case 'wadd': openTx(null, { type: d.t, walletId: v }); break;
       case 'walletsave': walletSave(v); break;
       case 'walletdel': walletDel(v); break;
       case 'saving': savingSheet(v); break;
